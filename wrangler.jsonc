@@ -11,7 +11,7 @@
 		"enabled": true
 	},
 	"triggers": {
-    	"crons": ["*/10 * * * *"]
+    	"crons": ["*/20 * * * *"]
   	},
 	"kv_namespaces": [
 		{

@@ -58,9 +58,13 @@ const K = {
   user: (chatId) => `user:${chatId}`,
   state: (chatId) => `state:${chatId}`,
   subs: () => `subs`,
+  // Legacy per-slot key (kept for backward compatibility; no longer used)
   seen: (chatId, slotKey) => `seen:${chatId}:${slotKey}`,
+  // New: per-day list of seen start-times (massively reduces KV ops)
+  seenDay: (chatId, dateStr) => `seen2:${chatId}:${dateStr}`,
   rl1: (chatId) => `rl1:${chatId}`, // 1 second lock
   rlm: (chatId) => `rlm:${chatId}`, // per-minute counter
+  nowrl: (chatId) => `nowrl:${chatId}`, // /now cooldown
 };
 
 // ---------- helpers ----------
@@ -159,6 +163,22 @@ function groupSlotsText(slots, header) {
 
   if (lines.length === 0) return header;
   return header + "\n" + lines.join("\n");
+}
+
+// ---------- Seen slots helpers ----------
+async function getSeenTimesForDay(env, chatId, dateStr) {
+  const raw = await env.SEEN.get(K.seenDay(chatId, dateStr));
+  const arr = raw ? jsonParseSafe(raw, []) : [];
+  if (!Array.isArray(arr)) return new Set();
+  return new Set(arr.filter((x) => typeof x === "string" && /^\d{2}:\d{2}$/.test(x)));
+}
+
+async function saveSeenTimesForDay(env, chatId, dateStr, setOrArr) {
+  const arr = Array.isArray(setOrArr) ? setOrArr : Array.from(setOrArr || []);
+  const uniqSorted = uniq(arr.filter((x) => typeof x === "string" && /^\d{2}:\d{2}$/.test(x))).sort();
+  await env.SEEN.put(K.seenDay(chatId, dateStr), JSON.stringify(uniqSorted), {
+    expirationTtl: 21 * 24 * 3600,
+  });
 }
 
 function textDaysSelected(days) {
@@ -313,31 +333,9 @@ async function removeSub(env, chatId) {
 
 // Snapshot current availability as "seen" for a user (quiet subscribe)
 async function snapshotSeenForUser(env, chatId, user) {
-  const unionDays = new Set(user.days || []);
-  const unionTimes = new Set(user.times || []);
-  if (unionDays.size === 0 || unionTimes.size === 0) return;
-
-  const now = new Date();
-  const dateStrs = [];
-  for (let i = 0; i < HORIZON_DAYS; i++) {
-    const d = new Date(now.getTime() + i * 86400000);
-    const ds = isoDateMsk(d);
-    const wd = weekdayFromMskDateStr(ds);
-    if (unionDays.has(wd)) dateStrs.push(ds);
-  }
-
-  for (const ds of dateStrs) {
-    const payload = await fetchDay(ds);
-    const candidates = extractSlots(payload, unionTimes);
-    for (const slot of candidates) {
-      const wd = new Date(slot.timeFrom).getUTCDay();
-      const start = hhmm(slot.timeFrom);
-      if (!unionDays.has(wd)) continue;
-      if (!unionTimes.has(start)) continue;
-      const key = slotKey(slot);
-      await env.SEEN.put(K.seen(chatId, key), "1", { expirationTtl: 21 * 24 * 3600 });
-    }
-  }
+  // Disabled to reduce KV usage and to allow immediate notifications after subscribe.
+  // (User requested: "пусть спамит при выборе, а потом показывает только новое")
+  return;
 }
 
 // ---------- Booking API ----------
@@ -509,6 +507,19 @@ async function handleStatus(env, chatId) {
 
 // Show current matches for the user
 async function handleNow(env, chatId) {
+  // Anti-spam: /now can be heavy (multiple API calls). Allow at most once per 2 minutes per chat.
+  const coolKey = K.nowrl(chatId);
+  const last = await env.SEEN.get(coolKey);
+  const nowTs = Date.now();
+  const lastTs = last ? Number(last) : 0;
+  if (Number.isFinite(lastTs) && lastTs > 0 && nowTs - lastTs < 120000) {
+    const sec = Math.ceil((120000 - (nowTs - lastTs)) / 1000);
+    await tgSend(env, chatId, `Давай не так быстро 🙂 /now можно раз в 2 минуты. Подожди ${sec}с.`);
+    return;
+  }
+  // KV TTL must be >= 60s, so store timestamp and keep the key for 10 minutes.
+  await env.SEEN.put(coolKey, String(nowTs), { expirationTtl: 600 });
+
   const user = await getUser(env, chatId);
   if (!user.enabled) {
     await tgSend(env, chatId, "Подписка сейчас выключена. Включи через /start → ✅ Подтвердить");
@@ -590,9 +601,6 @@ async function handleConfirm(env, chatId, messageId, ctx) {
   user.enabled = true;
   await saveUser(env, chatId, user);
   await addSub(env, chatId);
-
-  // Quiet subscribe: snapshot current availability as seen (async)
-  ctx.waitUntil(snapshotSeenForUser(env, chatId, user));
 
   await tgAnswerCallback(env, ctx.callbackId, "Готово! Подписка включена ✅");
 
@@ -860,6 +868,9 @@ async function cronRun(env) {
 
     const lines = [];
 
+    // Cache seen sets per date for this user (<= 14 reads per cron run)
+    const seenByDate = new Map(); // dateStr -> Set("HH:MM")
+
     for (const slot of allCandidates) {
       const wd = new Date(slot.timeFrom).getUTCDay();
       if (!daySet.has(wd)) continue;
@@ -867,14 +878,25 @@ async function cronRun(env) {
       const start = hhmm(slot.timeFrom);
       if (!timeSet.has(start)) continue;
 
-      const key = slotKey(slot);
-      const seenKey = K.seen(chatId, key);
+      const dt = new Date(slot.timeFrom);
+      const dateStr = isoDateMsk(dt);
 
-      const already = await env.SEEN.get(seenKey);
-      if (already) continue;
+      let seenSet = seenByDate.get(dateStr);
+      if (!seenSet) {
+        seenSet = await getSeenTimesForDay(env, chatId, dateStr);
+        seenByDate.set(dateStr, seenSet);
+      }
 
-      await env.SEEN.put(seenKey, "1", { expirationTtl: 21 * 24 * 3600 });
+      if (seenSet.has(start)) continue;
+
+      // Mark as seen in memory; persist after the loop
+      seenSet.add(start);
       lines.push(slot);
+    }
+
+    // Persist updated seen sets only for dates that changed
+    for (const [dateStr, set] of seenByDate.entries()) {
+      await saveSeenTimesForDay(env, chatId, dateStr, set);
     }
 
     if (lines.length > 0) {
